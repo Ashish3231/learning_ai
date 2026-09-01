@@ -3,7 +3,7 @@ import fsp from 'fs/promises';
 import express from 'express';
 import OpenAI from 'openai';
 import { PDFParse } from 'pdf-parse';
-import { addChunks, countChunks, hasSource, queryChunks, COLLECTION_NAME } from './store/chroma.js';
+import { addChunks, countChunks, hasSource, queryChunks, TABLE_NAME } from './store/pgvector.js';
 
 // Load .env into process.env when present (built into Node >= 20.12).
 // In production the platform usually injects env vars, so a missing file is fine.
@@ -44,7 +44,7 @@ const { generateEmbedding, EMBEDDING_MODEL } = await import(PROVIDERS[PROVIDER])
 
 console.log(`Embeddings: ${PROVIDER} (${EMBEDDING_MODEL})`);
 
-// Chroma stores this alongside the vectors so a later run can check it is
+// Stored alongside the vectors so a later run can check it is
 // reading vectors the current model can actually be compared against.
 const EMBEDDER = { provider: PROVIDER, model: EMBEDDING_MODEL };
 
@@ -123,18 +123,18 @@ function recursiveSplit(text, chunkSize = CHUNK_SIZE, separators = ['\n\n', '\n'
 }
 
 // ---------------------------------------------------------------------------
-// Indexing: chunk -> embed -> store in Chroma
+// Indexing: chunk -> embed -> store in Postgres
 // ---------------------------------------------------------------------------
 
-// The shared pipeline: chunk any text, embed the chunks, write them to Chroma.
+// The shared pipeline: chunk any text, embed the chunks, write them to Postgres.
 async function indexText(text, metadata) {
   const source = metadata.source;
 
   // Embedding is the slow, and for hosted providers the paid, part of the run.
-  // Chroma keeps its data on disk, so once a source is in there a restart can
+  // Postgres keeps the vectors, so once a source is in there a restart can
   // skip straight to answering questions.
   if (await hasSource(EMBEDDER, source)) {
-    console.log(`Already indexed: ${source} (delete ./chroma-data to rebuild)`);
+    console.log(`Already indexed: ${source} (drop the table to rebuild)`);
     return;
   }
 
@@ -186,8 +186,12 @@ async function retrieveContext(question, topK = TOP_K) {
 
   console.log(
     `Retrieved ${matches.length} chunks: ` +
-      matches.map((match) => `${match.metadata.source}#${match.metadata.chunkIndex} ` +
-        `(${match.score.toFixed(3)})`).join(', ')
+      matches
+        .map(
+          (match) =>
+            `${match.metadata.source}#${match.metadata.chunkIndex} ` + `(${match.score.toFixed(3)})`
+        )
+        .join(', ')
   );
 
   return matches.map((match) => match.text).join('\n\n---\n\n');
@@ -210,7 +214,7 @@ app.get('/', (req, res) => {
 const SYSTEM_PROMPT = `
   You are a helpful school assistant.
 
-  Answer the question only using the provided context.
+  Answer the question using the provided context.
 
   If the answer cannot be found in the context,
   say "I don't have enough information."
@@ -295,7 +299,7 @@ try {
   await buildVectorStore(PDF_PATH);
   await buildVectorStoreFromText(paragraph, 'school-info');
 
-  console.log(`Collection "${COLLECTION_NAME}" holds ${await countChunks(EMBEDDER)} chunks`);
+  console.log(`Table "${TABLE_NAME}" holds ${await countChunks(EMBEDDER)} chunks`);
 } catch (error) {
   // Without the vector store /chat has nothing to retrieve, so stop here
   // rather than serving answers with an empty context.

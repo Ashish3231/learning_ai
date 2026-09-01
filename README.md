@@ -3,27 +3,29 @@
 A retrieval-augmented chatbot over a PDF.
 
 ```
-Load a PDF  →  Split into chunks  →  Generate embeddings  →  Store in ChromaDB
+Load a PDF  →  Split into chunks  →  Generate embeddings  →  Store in pgvector
                                                                      ↓
       Generate the answer  ←  Send context to the LLM  ←  Retrieve top 3 chunks  ←  Ask a question
 ```
 
 ## Running it
 
-Chroma's JS client talks to a Chroma server over HTTP — unlike the Python
-package there is no embedded mode — so it runs as its own process.
+The vector store is Postgres with the [pgvector](https://github.com/pgvector/pgvector)
+extension. `compose.yaml` runs an image that has it preinstalled; any Postgres
+with the extension available works, point `DATABASE_URL` at it.
 
 ```sh
 npm install
 cp .env.example .env       # then fill in OPENAI_API_KEY
 
-npm run chroma             # terminal 1: vector database on :8000
-npm run dev                # terminal 2: the app on :4000
+npm run db                 # Postgres on :5432 (docker compose up -d)
+npm run dev                # the app on :4000
 ```
 
 The first start downloads the embedding model (~90 MB, once) and indexes
-`WPS 365.pdf`. Chroma persists to `./chroma-data`, so later starts skip
-straight to serving. Delete that directory to force a re-index.
+`WPS 365.pdf`. The chunks stay in Postgres, so later starts skip straight to
+serving. `npm run db:stop` stops the database; the volume outlives it, so
+re-indexing only happens if you drop the table.
 
 ## Asking a question
 
@@ -43,7 +45,12 @@ and fine while a document is small.
 | --- | --- |
 | [server.js](server.js) | loading, chunking, the two endpoints |
 | [embeddings/](embeddings/) | one module per provider, same `generateEmbedding()` |
-| [store/chroma.js](store/chroma.js) | the ChromaDB collection: write, query |
+| [store/pgvector.js](store/pgvector.js) | the chunks table: schema, write, search |
+
+One table holds the chunk text, its metadata and the embedding. Search is
+`ORDER BY embedding <=> $1` — pgvector's cosine distance — backed by an HNSW
+index. The table is created on the first index run, once the width of the
+vectors is known.
 
 ## Configuration
 
@@ -51,7 +58,8 @@ All optional except the API key; see [.env.example](.env.example) for the full
 list. The ones worth knowing:
 
 - `EMBEDDING_PROVIDER` — `huggingface` (local, default), `openai`, `gemini`, `ollama`.
-  Vectors from different models are not comparable, so switching providers
-  needs a fresh `CHROMA_COLLECTION` (the app checks, and says so).
+  Vectors from different models are not comparable, and a `vector(n)` column is
+  fixed at one width, so switching providers needs a fresh `PG_TABLE` (the app
+  records which model wrote a table, checks, and says so).
 - `TOP_K` — chunks retrieved per question, default 3.
 - `PDF_PATH` — the document indexed at startup.

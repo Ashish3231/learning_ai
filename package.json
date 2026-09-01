@@ -7,18 +7,19 @@
   "scripts": {
     "start": "node server.js",
     "dev": "nodemon server.js",
-    "chroma": "chroma run --path ./chroma-data"
+    "db": "docker compose up -d --wait",
+    "db:stop": "docker compose down"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "dependencies": {
     "@huggingface/transformers": "^4.2.0",
-    "chromadb": "^3.5.0",
     "express": "^5.2.1",
     "nodemon": "^3.1.14",
     "openai": "^7.5.0",
-    "pdf-parse": "^2.4.5"
+    "pdf-parse": "^2.4.5",
+    "pg": "^8.23.0"
   },
   "overrides": {
     "onnxruntime-node": "1.23.2"
