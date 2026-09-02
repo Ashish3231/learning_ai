@@ -1,11 +1,15 @@
 # chatbot
 
-A retrieval-augmented chatbot over a PDF.
+A retrieval-augmented chatbot over a PDF, that holds a conversation.
 
 ```
 Load a PDF  →  Split into chunks  →  Generate embeddings  →  Store in pgvector
                                                                      ↓
-      Generate the answer  ←  Send context to the LLM  ←  Retrieve top 3 chunks  ←  Ask a question
+   Generate the answer  ←  Send context + history to the LLM  ←  Retrieve top 3 chunks
+            ↑                                                        ↑
+      Remember the turn                    Rewrite the follow-up as a standalone question
+            ↑                                                        ↑
+            └──────────────  Conversation history  ──────────────────┘
 ```
 
 ## Running it
@@ -30,27 +34,152 @@ re-indexing only happens if you drop the table.
 ## Asking a question
 
 ```sh
-curl -N localhost:4000/chat \
+curl localhost:4000/chat \
   -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"Who teaches Mathematics?"}]}'
+  -d '{"message":"Who teaches Mathematics in class 10-A?"}'
 ```
 
-The answer streams back as plain text. `POST /pdf-loader` takes the same body
-but skips retrieval and puts the whole PDF in the prompt — a useful comparison,
-and fine while a document is small.
+```json
+{
+  "sessionId": "29a2b0fc-e830-4b09-90cc-6a7672c6c6b5",
+  "answer": "In class 10-A, Mathematics is taught by Rahul Sharma.",
+  "sources": [{ "source": "school-info", "chunk": 0, "score": 0.645 }],
+  "history": [
+    { "role": "user", "content": "Who teaches Mathematics in class 10-A?" },
+    { "role": "assistant", "content": "In class 10-A, Mathematics is taught by Rahul Sharma." }
+  ]
+}
+```
+
+**Send `sessionId` back on the next request, or there is no conversation.** A
+request without a valid one starts a fresh conversation, so two calls in a row
+are two strangers talking:
+
+```sh
+curl localhost:4000/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"sessionId":"29a2b0fc-...","message":"And English?"}'
+```
+
+An id the server did not issue is ignored rather than trusted and a new one is
+minted — so a typo'd id looks exactly like forgetting to send one.
+
+`sources` names the chunks the answer was built from, which is the quickest way
+to tell a grounded answer from an invented one. `standaloneQuestion` appears
+when the follow-up was rewritten before retrieval — see below.
+
+`history` is the conversation as it now stands, this exchange included, so a UI
+can render the transcript from the reply without keeping a second copy of it. It
+is the same window the model was given: the last `HISTORY_TURNS` exchanges, so
+it stops growing once a conversation passes that length.
+
+`DELETE /chat/<sessionId>` forgets a conversation.
+
+### Which conversations are alive
+
+```sh
+curl localhost:4000/sessions
+```
+
+```json
+{
+  "count": 2,
+  "sessions": [
+    {
+      "sessionId": "bb117d5a-0163-4e2d-bfe8-77219cfbdff6",
+      "turns": 2,
+      "lastMessageAt": "2026-09-02T11:21:59.633Z",
+      "idleSeconds": 0
+    },
+    {
+      "sessionId": "f8403b4b-97f2-4965-846b-f3d005980dde",
+      "turns": 1,
+      "lastMessageAt": "2026-09-02T11:21:57.428Z",
+      "idleSeconds": 2
+    }
+  ]
+}
+```
+
+Most recently used first — the order they are evicted in, backwards. Metadata
+only; what was said stays in the session. A conversation leaves this list when
+it is deleted, when `SESSION_TTL_MINUTES` passes without a message, or when it
+is the oldest and `MAX_SESSIONS` is reached. A restart empties it.
+
+A session id is the whole of a conversation's security — anyone holding one can
+continue it and read its history back — so listing every id is a thing to do on
+localhost. Put it behind auth, or take it out, before this serves anyone but you.
+
+### Streaming
+
+Pass `"stream": true` and the answer streams back token by token as plain text,
+which is what a chat UI wants. A stream has nowhere to put anything but the
+answer, so the id comes back in the `X-Session-Id` response header instead, and
+there is no `sources` or `history`:
+
+```sh
+curl -N localhost:4000/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"message":"Who teaches Mathematics?","stream":true}'
+```
+
+`POST /pdf-loader` takes the same body but skips retrieval and puts the whole
+PDF in the prompt — a useful comparison, and fine while a document is small.
+
+## What makes it conversational
+
+"And English?" is not a searchable question. It shares almost no words with the
+chunk that answers it, and "how many students are in her class?" shares none at
+all — embed either one as it stands and retrieval comes back with near-misses.
+
+So before anything is retrieved, the follow-up is rewritten into a question that
+stands on its own, using the conversation so far:
+
+```
+Condensed: "And English?" -> "Who teaches English in class 10-A at ABC International School?"
+Condensed: "How many students are in her class?" -> "How many students are in Priya Singh's class?"
+```
+
+That rewrite is one extra LLM call, skipped on the first question of a
+conversation, and it is most of what separates a conversation from a series of
+unrelated questions. The rewritten question is used **only** for retrieval — the
+model still sees what was actually typed, along with the recent history, so the
+answer reads as a reply rather than an unprompted lecture.
+
+The last `HISTORY_TURNS` exchanges are carried forward. Older ones are dropped:
+they cost tokens on every request and rarely change the answer.
+
+### Two request shapes
+
+| Body | History comes from | Stored |
+| --- | --- | --- |
+| `{ message, sessionId? }` | the server's session | in memory, until it expires |
+| `{ messages: [...] }` | the array you send | nothing |
+
+Either can carry `"stream": true`. The stateless shape has no session to name,
+so its reply has no `sessionId`.
+
+The second is the stateless shape — the client keeps the transcript and replays
+it, and the server holds nothing between requests.
 
 ## The pieces
 
 | Path | Step |
 | --- | --- |
-| [server.js](server.js) | loading, chunking, the two endpoints |
+| [server.js](server.js) | loading, chunking, condensing, the endpoints |
 | [embeddings/](embeddings/) | one module per provider, same `generateEmbedding()` |
 | [store/pgvector.js](store/pgvector.js) | the chunks table: schema, write, search |
+| [memory/conversations.js](memory/conversations.js) | sessions: history, trimming, expiry |
 
 One table holds the chunk text, its metadata and the embedding. Search is
 `ORDER BY embedding <=> $1` — pgvector's cosine distance — backed by an HNSW
 index. The table is created on the first index run, once the width of the
 vectors is known.
+
+Conversations, unlike embeddings, are cheap to rebuild and are not worth a
+round trip to Postgres, so they live in a `Map` in the process — which means
+they do not survive a restart and are not shared by a second instance. Swapping
+that module for a table or Redis is four functions' worth of work.
 
 ## Configuration
 
@@ -62,4 +191,7 @@ list. The ones worth knowing:
   fixed at one width, so switching providers needs a fresh `PG_TABLE` (the app
   records which model wrote a table, checks, and says so).
 - `TOP_K` — chunks retrieved per question, default 3.
+- `HISTORY_TURNS` — question/answer pairs kept per session, default 5.
+- `CONDENSE_TURNS` — pairs shown to the question rewriter, default 2.
+- `SESSION_TTL_MINUTES` — idle time before a conversation is forgotten, default 60.
 - `PDF_PATH` — the document indexed at startup.
