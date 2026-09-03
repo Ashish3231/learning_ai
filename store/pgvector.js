@@ -89,6 +89,9 @@ async function ensureSchema({ provider, model }, dimensions) {
       );
     }
 
+    // A table created before keywordChunks existed has no full-text index yet.
+    await ensureFtsIndex();
+
     ready = true;
     return true;
   }
@@ -121,6 +124,8 @@ async function ensureSchema({ provider, model }, dimensions) {
     CREATE INDEX IF NOT EXISTS ${TABLE_NAME}_source_idx ON ${TABLE_NAME} (source)
   `);
 
+  await ensureFtsIndex();
+
   await pool.query(
     `INSERT INTO ${REGISTRY} (table_name, provider, model, dimensions)
      VALUES ($1, $2, $3, $4) ON CONFLICT (table_name) DO NOTHING`,
@@ -129,6 +134,18 @@ async function ensureSchema({ provider, model }, dimensions) {
 
   ready = true;
   return true;
+}
+
+/**
+ * The index behind keywordChunks. Separate from the table creation because
+ * tables created before that search existed need it too, and CREATE INDEX IF
+ * NOT EXISTS costs nothing on the runs where it is already there.
+ */
+async function ensureFtsIndex() {
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS ${TABLE_NAME}_content_fts_idx
+      ON ${TABLE_NAME} USING gin (to_tsvector('english', content))
+  `);
 }
 
 /**
@@ -266,6 +283,53 @@ export async function queryChunks(embedder, embedding, topK) {
       ORDER BY embedding <=> $1::vector
       LIMIT $2`,
     [toVector(embedding), topK]
+  );
+
+  return rows.map((row) => ({
+    text: row.content,
+    score: Number(row.score),
+    metadata: { ...row.metadata, source: row.source, chunkIndex: row.chunk_index },
+  }));
+}
+
+/**
+ * The other half of a hybrid search: literal word matching, ranked by
+ * Postgres' own text search.
+ *
+ * Embeddings are good at meaning and bad at exact strings — "WPS 365" and
+ * "WPS 366" sit almost on top of each other in vector space. When the user
+ * wants those characters found, this is the search that finds them.
+ *
+ * Returns the same [{ text, score, metadata }] shape as queryChunks, though
+ * the score is a text rank and not a cosine similarity, so the two are worth
+ * merging by rank and not by value.
+ */
+export async function keywordChunks(embedder, question, topK) {
+  if (!(await ensureSchema(embedder))) {
+    return [];
+  }
+
+  // Keep letters and digits only, then OR the words together. Stripping the
+  // punctuation is what makes it safe to hand to to_tsquery, and OR rather
+  // than AND is what keeps a long question from matching nothing at all.
+  const terms = question
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((word) => word.length > 2);
+
+  if (terms.length === 0) {
+    return [];
+  }
+
+  const { rows } = await pool.query(
+    `SELECT content, source, chunk_index, metadata,
+            ts_rank(to_tsvector('english', content), query) AS score
+       FROM ${TABLE_NAME}, to_tsquery('english', $1) AS query
+      WHERE to_tsvector('english', content) @@ query
+      ORDER BY score DESC
+      LIMIT $2`,
+    [terms.join(' | '), topK]
   );
 
   return rows.map((row) => ({

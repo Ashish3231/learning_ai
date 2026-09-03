@@ -5,9 +5,9 @@ A retrieval-augmented chatbot over a PDF, that holds a conversation.
 ```
 Load a PDF  →  Split into chunks  →  Generate embeddings  →  Store in pgvector
                                                                      ↓
-   Generate the answer  ←  Send context + history to the LLM  ←  Retrieve top 3 chunks
+   Generate the answer  ←  Send context + history to the LLM  ←  Retrieve, or don't
             ↑                                                        ↑
-      Remember the turn                    Rewrite the follow-up as a standalone question
+      Remember the turn                    Classify the question: route, topK, search
             ↑                                                        ↑
             └──────────────  Conversation history  ──────────────────┘
 ```
@@ -149,6 +149,86 @@ answer reads as a reply rather than an unprompted lecture.
 The last `HISTORY_TURNS` exchanges are carried forward. Older ones are dropped:
 they cost tokens on every request and rarely change the answer.
 
+## Adaptive retrieval
+
+The fixed pipeline does the same work for every message: rewrite it, embed it,
+search, put three chunks in the prompt. But "hi" needs no documents at all, and
+"compare the two teachers and list everything you have" needs more than three
+chunks from more than one place.
+
+So each question is classified first, and four things follow from the answer:
+
+| Type | Retrieve? | topK | Search |
+| --- | --- | --- | --- |
+| `chitchat` — "hi", "thanks" | no | – | – |
+| `conversational` — "what's my name?" | no | – | – |
+| `factual` — one fact to look up | yes | 3 | vector |
+| `keyword` — an exact code or quoted phrase | yes | 5 | hybrid |
+| `complex` — a comparison, a summary, a list | yes | 8 | multi-query |
+
+Every reply carries that row of the table back, whichever way it was routed:
+
+```json
+"routing": {
+  "type": "complex",
+  "retrieved": true,
+  "topK": 8,
+  "strategy": "multi_query",
+  "classifiedBy": "rules",
+  "kept": 6,
+  "ms": 412
+}
+```
+
+A question that skipped retrieval reports the same four fields — `"retrieved":
+false`, `"topK": 0`, `"strategy": "none"` — so a client never has to special-case
+that branch. `kept` is only there when something was actually searched.
+
+**Query classification.** Plain rules catch the obvious cases for free —
+greetings, `"quoted phrases"`, code-shaped tokens like `WPS 365`, words like
+*compare* and *summarize*. Only what the rules cannot place costs an LLM call,
+and that answer is cached, so the same question is never classified twice.
+`classifiedBy` says who decided: `rules`, `llm` or `cache`.
+
+**Retrieval routing.** `chitchat` and `conversational` skip retrieval entirely —
+no rewrite call, no embedding call, no database query, and no context in the
+prompt. The conversation already holds the answer.
+
+**Dynamic topK.** The type sets the ballpark and the question's length nudges
+it: a question with three clauses gets more, a short pointed one gets fewer,
+always inside `ADAPTIVE_MIN_TOP_K`..`ADAPTIVE_MAX_TOP_K`. Then the tail is
+trimmed — search returns `topK` rows whether or not the document holds `topK`
+relevant passages, and a chunk far below the best match is noise the model has
+to work around. `kept` against `topK` is the gap; a steady one means `topK` is
+set higher than the corpus can use. If even the best match is below
+`ADAPTIVE_MIN_SCORE`, nothing is passed on and the model says it does not know,
+rather than dressing up the nearest unrelated passage.
+
+**Search strategy.** Three of them:
+
+- `vector` — one embedding, one search. Meaning, which is what most questions want.
+- `hybrid` — vector search and Postgres full-text search at the same time, merged
+  by [reciprocal rank fusion](https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf).
+  Embeddings are good at meaning and bad at exact strings: `WPS 365` and `WPS 366`
+  sit almost on top of each other in vector space. Each source says which search
+  found it — `"via": "vector+keyword"` is a chunk both agreed on.
+- `multi_query` — the question is rephrased a couple of ways, all of them embedded
+  in one batched call, each searched, and the lists fused. A broad question rarely
+  shares wording with every passage that answers it.
+
+**Cost and latency.** Chit-chat now costs one LLM call instead of three (classify
+by rule, no rewrite, no embedding, no search), and answers in about a millisecond
+of routing. The two halves of a hybrid search run concurrently, so it costs the
+slower of them rather than the sum. Rephrasings are embedded in a single batched
+call. Classifications are cached. And retrieving 3 chunks instead of 8 for a
+simple question is prompt tokens saved on that turn *and* every later turn it
+stays in the history for.
+
+Routing is an optimisation and never a reason to fail: a classifier or expansion
+call that errors falls back to the plain vector path. `ADAPTIVE_RAG=false` turns
+the whole thing off and restores the fixed pipeline, which is the way to see what
+the routing is buying you.
+
 ### Two request shapes
 
 | Body | History comes from | Stored |
@@ -166,10 +246,21 @@ it, and the server holds nothing between requests.
 
 | Path | Step |
 | --- | --- |
-| [server.js](server.js) | loading, chunking, condensing, the endpoints |
-| [embeddings/](embeddings/) | one module per provider, same `generateEmbedding()` |
-| [store/pgvector.js](store/pgvector.js) | the chunks table: schema, write, search |
+| [server.js](server.js) | loading, chunking, indexing, the endpoints |
+| [env.js](env.js) | loads `.env`, imported first so it lands before anything reads it |
+| [llm.js](llm.js) | the OpenAI client, and the two models that use it |
+| [embeddings/index.js](embeddings/index.js) | picks the provider; the rest of the folder is one module each |
+| [rag/classify.js](rag/classify.js) | query classification: rules, LLM fallback, cache |
+| [rag/adaptive.js](rag/adaptive.js) | the routing table: retrieve or not, topK, which search |
+| [rag/search.js](rag/search.js) | the three searches, score trimming, rank fusion |
+| [rag/condense.js](rag/condense.js) | rewriting a follow-up into a standalone question |
+| [rag/retrieve.js](rag/retrieve.js) | the fixed pipeline, kept for comparison |
+| [store/pgvector.js](store/pgvector.js) | the chunks table: schema, write, vector and keyword search |
 | [memory/conversations.js](memory/conversations.js) | sessions: history, trimming, expiry |
+
+`POST /chat` reads straight down: parse the body, `await` one of the two
+retrievers, `await` the reply. Both retrievers return the same shape, so the
+endpoint has one line that knows which is running and no callbacks at all.
 
 One table holds the chunk text, its metadata and the embedding. Search is
 `ORDER BY embedding <=> $1` — pgvector's cosine distance — backed by an HNSW
@@ -190,7 +281,13 @@ list. The ones worth knowing:
   Vectors from different models are not comparable, and a `vector(n)` column is
   fixed at one width, so switching providers needs a fresh `PG_TABLE` (the app
   records which model wrote a table, checks, and says so).
-- `TOP_K` — chunks retrieved per question, default 3.
+- `TOP_K` — chunks retrieved per question when adaptive routing is off, default 3.
+- `ADAPTIVE_RAG` — `false` for the fixed pipeline, default on.
+- `ROUTER_MODEL` — model used to classify and rephrase; the smallest one you have
+  is enough. Defaults to `CHAT_MODEL`.
+- `ADAPTIVE_MAX_TOP_K` / `ADAPTIVE_MIN_TOP_K` — bounds on the per-question topK.
+- `ADAPTIVE_SCORE_RATIO` / `ADAPTIVE_MIN_SCORE` — how much worse than the best
+  match a chunk may be before it is dropped, relatively and absolutely.
 - `HISTORY_TURNS` — question/answer pairs kept per session, default 5.
 - `CONDENSE_TURNS` — pairs shown to the question rewriter, default 2.
 - `SESSION_TTL_MINUTES` — idle time before a conversation is forgotten, default 60.
