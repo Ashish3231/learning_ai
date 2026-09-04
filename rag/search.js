@@ -145,7 +145,7 @@ function trimByScore(matches) {
 }
 
 /** The id a chunk is deduplicated by when two searches both return it. */
-function keyOf(match) {
+export function keyOf(match) {
   return `${match.metadata.source}#${match.metadata.chunkIndex}`;
 }
 

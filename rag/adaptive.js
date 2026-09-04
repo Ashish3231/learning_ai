@@ -88,6 +88,7 @@ export async function adaptiveRetrieve(history, question) {
     return {
       context: '',
       sources: [],
+      matches: [],
       routing: {
         type,
         retrieved: false,
@@ -129,6 +130,9 @@ export async function adaptiveRetrieve(history, question) {
   return {
     context: toContext(matches),
     sources: toSources(matches),
+    // The rows behind that context. /chat never looks at them; the corrective
+    // layer grades them, and re-derives its own context from what survives.
+    matches,
     standaloneQuestion,
     routing,
   };

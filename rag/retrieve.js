@@ -19,6 +19,7 @@ export async function fixedRetrieve(history, question) {
   return {
     context: toContext(matches),
     sources: toSources(matches),
+    matches,
     standaloneQuestion,
   };
 }

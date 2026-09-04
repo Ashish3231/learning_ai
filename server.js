@@ -9,6 +9,8 @@ import { openai, CHAT_MODEL } from './llm.js';
 import { addChunks, countChunks, hasSource, TABLE_NAME } from './store/pgvector.js';
 import { adaptiveRetrieve } from './rag/adaptive.js';
 import { fixedRetrieve } from './rag/retrieve.js';
+import { correctiveRetrieve } from './rag/corrective.js';
+import { evaluateAnswer, JUDGE_BY_DEFAULT } from './rag/answer-quality.js';
 import {
   appendTurn,
   createSessionId,
@@ -152,7 +154,25 @@ async function buildVectorStoreFromText(text, source = 'inline-text') {
 // the routing is actually buying you.
 const ADAPTIVE_RAG = process.env.ADAPTIVE_RAG !== 'false';
 
-console.log(`Retrieval: ${ADAPTIVE_RAG ? 'adaptive' : 'fixed'}`);
+const baseRetrieve = ADAPTIVE_RAG ? adaptiveRetrieve : fixedRetrieve;
+
+// ...and a layer on top of whichever one runs. Both of them decide how to
+// search *before* searching, and neither looks at what came back: an empty
+// corpus still returns topK rows, and those rows still go into the prompt.
+//
+// The corrective layer grades what was retrieved, and when it does not answer
+// the question, rewrites the query and searches again with a different strategy
+// (rag/corrective.js). CORRECTIVE_RAG=false removes it, which is how to see
+// what the checking is buying you.
+const CORRECTIVE_RAG = process.env.CORRECTIVE_RAG !== 'false';
+
+const retrieve = CORRECTIVE_RAG
+  ? (history, question) => correctiveRetrieve(history, question, baseRetrieve)
+  : baseRetrieve;
+
+console.log(
+  `Retrieval: ${ADAPTIVE_RAG ? 'adaptive' : 'fixed'}${CORRECTIVE_RAG ? ' + corrective' : ''}`
+);
 
 // ---------------------------------------------------------------------------
 // Server
@@ -291,8 +311,8 @@ async function streamAnswer(res, messages) {
  * It takes the retrieved context as *data*, not as a callback — so each
  * endpoint below reads straight down the page instead of nesting.
  */
-async function sendAnswer(res, { sessionId, history, question, stream, retrieval }) {
-  const { context, sources, standaloneQuestion, routing } = retrieval;
+async function sendAnswer(res, { sessionId, history, question, stream, retrieval, evaluate }) {
+  const { context, sources, standaloneQuestion, routing, quality, correction } = retrieval;
 
   const messages = buildMessages({ history, question, context });
 
@@ -301,12 +321,41 @@ async function sendAnswer(res, { sessionId, history, question, stream, retrieval
     res.setHeader('X-Session-Id', sessionId);
   }
 
+  // Retrieval quality is known before a token is generated, so it is the one
+  // measurement a stream can still carry in a header. Answer quality is not:
+  // by the time it exists the body is on the wire, so it is logged instead.
+  if (quality) {
+    res.setHeader('X-Retrieval-Quality', `${quality.retrieval.verdict};${quality.retrieval.score}`);
+  }
+
   const answer = stream ? await streamAnswer(res, messages) : await completeAnswer(messages);
 
   // Only a completed answer is remembered. A stream that died half way would
   // otherwise leave a truncated reply behind to confuse every later turn.
   if (sessionId && answer) {
     appendTurn(sessionId, question, answer);
+  }
+
+  // The other half of the measurement. Retrieval quality says whether the right
+  // passages were found; this says whether the answer used them — and the two
+  // disagreeing is the most informative thing either can tell you. Only worth
+  // computing where there was a retrieval to be grounded in.
+  const evaluation = quality
+    ? await evaluateAnswer({
+        question,
+        context,
+        answer,
+        retrieval: quality.retrieval,
+        judge: evaluate,
+      })
+    : null;
+
+  if (evaluation) {
+    console.log(
+      `Answer: ${evaluation.diagnosis}` +
+        (evaluation.answer.support === null ? '' : `, support ${evaluation.answer.support}`) +
+        (evaluation.answer.judge ? `, judged ${evaluation.answer.judge.supported}` : '')
+    );
   }
 
   // A stream has nowhere to put anything except the answer, and it has already
@@ -333,6 +382,13 @@ async function sendAnswer(res, { sessionId, history, question, stream, retrieval
     // How the question was routed, and what that cost. Absent on the endpoints
     // that do not route.
     ...(routing ? { routing } : {}),
+    // What the retrieval was graded at, what the answer was graded at, and the
+    // one word that reads them together.
+    ...(evaluation
+      ? { quality: { ...quality, answer: evaluation.answer, diagnosis: evaluation.diagnosis } }
+      : {}),
+    // Whether the retrieval had to be corrected, and what each round did.
+    ...(correction ? { correction } : {}),
     history: transcript,
   });
 }
@@ -361,12 +417,10 @@ app.post('/chat', async (req, res) => {
   const { sessionId, question, history } = request;
 
   try {
-    // The adaptive step. Both pipelines return the same thing — context,
-    // sources, and what they did to get them — so this is the only line that
-    // has to know which one is running.
-    const retrieval = ADAPTIVE_RAG
-      ? await adaptiveRetrieve(history, question)
-      : await fixedRetrieve(history, question);
+    // Retrieve, grade, and correct if the grade was poor. Every pipeline
+    // returns the same thing — context, sources, and what it did to get them —
+    // so which one is configured is settled above and not here.
+    const retrieval = await retrieve(history, question);
 
     await sendAnswer(res, {
       sessionId,
@@ -376,6 +430,9 @@ app.post('/chat', async (req, res) => {
       // where a REST client can read it. Streaming is what a chat UI wants,
       // and stays one flag away.
       stream: req.body?.stream === true,
+      // The LLM judge on the answer is an extra call per request, so it is off
+      // unless this request asks for it or ANSWER_QUALITY=true says always.
+      evaluate: req.body?.evaluate === true || JUDGE_BY_DEFAULT,
       retrieval,
     });
   } catch (error) {

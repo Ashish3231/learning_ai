@@ -5,11 +5,17 @@ A retrieval-augmented chatbot over a PDF, that holds a conversation.
 ```
 Load a PDF  →  Split into chunks  →  Generate embeddings  →  Store in pgvector
                                                                      ↓
-   Generate the answer  ←  Send context + history to the LLM  ←  Retrieve, or don't
-            ↑                                                        ↑
-      Remember the turn                    Classify the question: route, topK, search
-            ↑                                                        ↑
-            └──────────────  Conversation history  ──────────────────┘
+                                     Classify the question: route, topK, search
+                                                                     ↓
+                                          Retrieve, or don't  ←──────┐
+                                                 ↓                   │ rewrite the query,
+                                        Grade what came back  ───────┘ search again
+                                                 ↓  good enough
+   Generate the answer  ←  Send context + history to the LLM
+            ↓
+      Grade the answer against the context  →  retrieval quality vs. answer quality
+            ↓
+      Remember the turn  ──────────────  Conversation history  ─────────┘
 ```
 
 ## Running it
@@ -229,7 +235,172 @@ call that errors falls back to the plain vector path. `ADAPTIVE_RAG=false` turns
 the whole thing off and restores the fixed pipeline, which is the way to see what
 the routing is buying you.
 
-### Two request shapes
+## Corrective retrieval
+
+Adaptive routing decides how hard to search *before* searching, and then nothing
+looks at what came back. That is the gap: a vector search always returns its
+`topK` rows, and it has no way of saying "none of these answer the question".
+Ask a document about school timetables what a bus pass costs and you still get
+three chunks, handed to the model as though they were context. A confident wrong
+answer usually starts there — not with a bad model, but with a prompt whose
+context nobody checked.
+
+So the retrieval is checked before it is used:
+
+```
+retrieve  →  grade each chunk  →  verdict  →  correct  →  merge  →  answer
+                                     │           ↑
+                                     └───────────┘  only when it was not good enough
+```
+
+**Retrieval evaluation and relevance grading.** Every retrieved chunk is graded
+against the question in one batched LLM call — per-chunk calls would cost more
+than the answer does:
+
+| Grade | Meaning |
+| --- | --- |
+| `relevant` | contains the answer, or part of it |
+| `partial` | about the right subject, does not contain the answer |
+| `irrelevant` | nothing to do with what was asked |
+
+The grades give the retrieval a verdict: `correct` if anything was graded
+relevant, `ambiguous` if only partials came back, `incorrect` if nothing did.
+The verdict is driven by the *best* grade rather than the average, because one
+chunk that answers the question is a good retrieval even alongside nine that do
+not. Gradings are cached by question and chunk set, so a repeated question is
+free the second time — 6ms instead of 3s.
+
+**Query rewriting.** An `ambiguous` or `incorrect` verdict means the search
+missed, and searching the same words again would return the same rows. So the
+query is rewritten first — not the way `condense.js` rewrites a follow-up, which
+happens before any search and resolves pronouns against the conversation, but
+the other problem: a standalone question in the wrong vocabulary. Users ask in
+the words they think in, documents are written in the words an institution files
+things under.
+
+```
+Rewrote: "What does a monthly school bus pass cost for students?"
+      -> "monthly student school bus pass cost"
+```
+
+**Fallback retrieval.** The rewritten query is searched with a *different*
+strategy, because repeating the one that just failed is not a fallback. Hybrid
+search goes first: a vector search that found nothing has already shown that
+meaning alone is not landing, and the keyword half is what catches the term the
+rewriter just supplied. Multi-query is second — broader, and a whole extra LLM
+call, so it is the last thing tried and not the first. Both rounds' keepers are
+merged, deduplicated, relevant before partial.
+
+They are merged **by grade and arrival order, not by score**, deliberately: the
+first round's scores are cosine similarities and a hybrid round's are fused text
+ranks, and sorting those together compares numbers that mean different things.
+
+**It will not invent context.** If both rounds come back irrelevant, the prompt
+gets no context at all and the model says it does not know — having *checked*
+that it does not, rather than having failed to notice. The same question, with
+grading off and on:
+
+```
+CORRECTIVE_RAG=false   sources: [{ "source": "school-info", "score": 0.26 }]
+CORRECTIVE_RAG=true    sources: []
+```
+
+Both abstained here, because the system prompt is already strict — but ungraded,
+an irrelevant chunk was still paid for in tokens *and* reported in `sources` as
+though the answer had been built from it. `sources` is only trustworthy if
+something checked it.
+
+**What it costs.** A `correct` verdict — the usual case — short-circuits before
+any of the correction machinery, so a working retrieval costs one small grading
+call on a cheap model. The expensive path only runs where the alternative was a
+wrong answer. `CORRECTIVE_RAG=false` removes the layer, which is how to see what
+the checking is buying you.
+
+Every reply carries what happened:
+
+```json
+"correction": {
+  "applied": true,
+  "verdict": "ambiguous",
+  "initialVerdict": "incorrect",
+  "attempts": [
+    { "query": "What does a monthly school bus pass cost for students?",
+      "strategy": "vector", "verdict": "incorrect", "found": 1, "kept": 0, "gradedBy": "llm" },
+    { "query": "monthly student school bus pass cost",
+      "strategy": "hybrid", "verdict": "ambiguous", "found": 6, "kept": 1, "gradedBy": "llm" }
+  ],
+  "ms": 6661
+}
+```
+
+A question that skipped retrieval reports `{ "applied": false, "reason":
+"no-retrieval" }` — there is nothing to evaluate, and grading an empty list
+would only bill a call to say so.
+
+## Retrieval quality vs. answer quality
+
+These are two different measurements of two different steps, and confusing them
+is how a RAG system gets debugged in the wrong place for a week. Every
+combination of them happens:
+
+|  | **answer is grounded** | **answer is not** |
+| --- | --- | --- |
+| **context is good** | `grounded` | `missed` — the passage was right there and the model did not use it. A generation problem: the prompt, the model, or the context ordering. Not the retriever. |
+| **context is bad** | `unsupported` — it answered anyway, from what the model already knew. The dangerous quadrant. | `honest-miss` — nothing was found and it said so. The pipeline working exactly as intended, and not a bug to chase. |
+
+Only the top-left is a good answer and only the bottom-right is a good failure.
+The other two look identical from outside — a user sees "an answer" or "I don't
+know" either way — which is why the diagnosis is worth computing rather than
+inferring from a transcript later.
+
+**Retrieval quality** falls out of the grading, so it costs nothing extra and is
+on every reply:
+
+```json
+"quality": {
+  "retrieval": {
+    "score": 1, "verdict": "correct", "precision": 1,
+    "chunks": 1, "retrieved": 1, "relevant": 1, "partial": 0, "irrelevant": 0
+  },
+  "answer": { "abstained": false, "support": 0.875, "grounded": true },
+  "diagnosis": "grounded"
+}
+```
+
+`score` is how good the context being sent is — the weighted mean of its grades,
+`1.0` for a prompt whose every passage answers the question. `precision` is a
+different question: the share of retrieved rows that survived grading. A high
+score with a low precision is a clean context bought with a lot of rows, which
+is a working pipeline with `topK` set too wide.
+
+**Answer quality** has a free half and a paid half. The free half always runs:
+whether the answer was an abstention, and what share of its content words appear
+in the context. The paid half is an LLM judge that reads the answer against the
+passages, one extra call, off unless a request asks for it:
+
+```sh
+curl localhost:4000/chat -H 'Content-Type: application/json'   -d '{"message":"Who teaches Mathematics?","evaluate":true}'
+```
+
+```json
+"judge": { "supported": "yes", "reason": "The answer directly states..." }
+```
+
+`ANSWER_QUALITY=true` turns it on for every request. The judge is skipped where
+there is no claim to check — an abstention, or an empty answer — and where it
+disagrees with the word-overlap heuristic it wins, because it read the answer
+and the heuristic counted words.
+
+Word overlap cannot measure everything, and says so rather than guessing: `"35"`
+is a perfectly grounded answer with no content words to count, so it reports
+`support: null`, `grounded: null` and a diagnosis of `unmeasured`. Those are
+exactly the answers the judge earns its call on.
+
+A streaming reply has nowhere to put any of this, so retrieval quality — which
+is known before a token is generated — comes back in an `X-Retrieval-Quality`
+header, and answer quality is logged.
+
+## Two request shapes
 
 | Body | History comes from | Stored |
 | --- | --- | --- |
@@ -254,13 +425,18 @@ it, and the server holds nothing between requests.
 | [rag/adaptive.js](rag/adaptive.js) | the routing table: retrieve or not, topK, which search |
 | [rag/search.js](rag/search.js) | the three searches, score trimming, rank fusion |
 | [rag/condense.js](rag/condense.js) | rewriting a follow-up into a standalone question |
+| [rag/corrective.js](rag/corrective.js) | grade the retrieval, and correct it when it was poor |
+| [rag/grade.js](rag/grade.js) | relevance grading, and the verdict on a retrieval |
+| [rag/rewrite.js](rag/rewrite.js) | rewriting a query that found nothing worth using |
+| [rag/answer-quality.js](rag/answer-quality.js) | grounding signals, the LLM judge, the diagnosis |
 | [rag/retrieve.js](rag/retrieve.js) | the fixed pipeline, kept for comparison |
 | [store/pgvector.js](store/pgvector.js) | the chunks table: schema, write, vector and keyword search |
 | [memory/conversations.js](memory/conversations.js) | sessions: history, trimming, expiry |
 
-`POST /chat` reads straight down: parse the body, `await` one of the two
-retrievers, `await` the reply. Both retrievers return the same shape, so the
-endpoint has one line that knows which is running and no callbacks at all.
+`POST /chat` reads straight down: parse the body, `await` the retriever, `await`
+the reply. Every pipeline returns the same shape and the corrective layer wraps
+whichever one is configured, so which combination is running is settled once at
+startup and the endpoint has no callbacks at all.
 
 One table holds the chunk text, its metadata and the embedding. Search is
 `ORDER BY embedding <=> $1` — pgvector's cosine distance — backed by an HNSW
@@ -288,6 +464,15 @@ list. The ones worth knowing:
 - `ADAPTIVE_MAX_TOP_K` / `ADAPTIVE_MIN_TOP_K` — bounds on the per-question topK.
 - `ADAPTIVE_SCORE_RATIO` / `ADAPTIVE_MIN_SCORE` — how much worse than the best
   match a chunk may be before it is dropped, relatively and absolutely.
+- `CORRECTIVE_RAG` — `false` to use the retrieval ungraded, default on.
+- `GRADE_KEEP_PARTIAL` — `false` to send only passages that answer the question,
+  rather than on-topic ones too.
+- `CRAG_MAX_CORRECTIONS` — correction rounds allowed, default 1. Each is one
+  rewrite call plus one search.
+- `CRAG_FALLBACK_STRATEGIES` — the searches a correction falls back to, in order,
+  default `hybrid,multi_query`.
+- `ANSWER_QUALITY` — `true` to run the LLM judge on every answer; otherwise it is
+  per-request with `"evaluate": true`.
 - `HISTORY_TURNS` — question/answer pairs kept per session, default 5.
 - `CONDENSE_TURNS` — pairs shown to the question rewriter, default 2.
 - `SESSION_TTL_MINUTES` — idle time before a conversation is forgotten, default 60.
